@@ -6,16 +6,23 @@ import hashlib
 import json
 from pathlib import Path
 import secrets
+import signal
 import sys
+import threading
 import urllib.error
 import urllib.request
-from typing import Any
+from typing import Any, Callable
 
+from .authorization import BUNDLES
 from .config import LinkConfig, default_capabilities, load_config, resolve_paths, save_config
 from .crypto import generate_secret, sign_request
-from .hub import HubStore, hub_json_request, hub_worker_loop, hub_worker_once, serve_hub
+from .hub import HubStore, hub_json_request, hub_worker_loop, hub_worker_once, release_worker_loop, release_worker_once, serve_hub
 from .models import NodeRecord, PairingRecord
-from .protocol import profile_public_dict
+from .monitoring import collect_observation
+from .protocol import PROTOCOL_VERSION, PROTOCOL_VERSION_HEADER, profile_public_dict
+from .release_ops import run_release_operation
+from .retention import RetentionConfig, run_retention
+from .secrets import ensure_private_dir, secure_file_mode
 from .server import serve
 from .store import LinkStore
 
@@ -52,6 +59,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_pair.add_argument("node_url")
     p_pair.add_argument("--token", help="pairing token from remote pair-token create or /pair/start; if omitted, Link requests one")
 
+    p_grant = _with_home(sub.add_parser("grant", help="assign an explicit role to a paired node"))
+    p_grant.add_argument("node")
+    p_grant.add_argument("--role", required=True, choices=sorted(BUNDLES))
+
     p_enroll = _with_home(sub.add_parser("enroll", help="enroll this node with a Hermes Link hub"))
     p_enroll.add_argument("hub_url")
     p_enroll.add_argument("--token", required=True, help="one-time enrollment token from the hub")
@@ -71,13 +82,19 @@ def build_parser() -> argparse.ArgumentParser:
     p_hub_status = _with_home(sub.add_parser("hub-status", help="fetch hub task status/result"))
     p_hub_status.add_argument("task_id")
 
+    p_hub_monitoring = _with_home(sub.add_parser("hub-monitoring", help="fetch a node's latest monitoring observation via the hub"))
+    p_hub_monitoring.add_argument("node")
+
     p_hub = sub.add_parser("hub", help="run a central Hermes Link registry/relay hub")
     hub_sub = p_hub.add_subparsers(dest="hub_command", required=True)
-    p_hub_init = _with_home(hub_sub.add_parser("init", help="initialize hub database"))
+    _with_home(hub_sub.add_parser("init", help="initialize hub database"))
     p_hub_token = _with_home(hub_sub.add_parser("token", help="create one-time enrollment token"))
     p_hub_token.add_argument("--node-id")
     p_hub_token.add_argument("--alias", action="append", default=[])
     p_hub_token.add_argument("--ttl", type=int, default=600)
+    p_hub_grant = _with_home(hub_sub.add_parser("grant", help="assign an explicit role to an enrolled hub node"))
+    p_hub_grant.add_argument("node")
+    p_hub_grant.add_argument("--role", required=True, choices=sorted(BUNDLES))
     p_hub_serve = _with_home(hub_sub.add_parser("serve", help="serve hub HTTP API"))
     p_hub_serve.add_argument("--host", default="127.0.0.1")
     p_hub_serve.add_argument("--port", type=int, default=8770)
@@ -116,6 +133,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_update_check = _with_home(sub.add_parser("update-check", help="check local or paired-node Hermes/Link update state"))
     p_update_check.add_argument("node", nargs="?")
 
+    p_monitoring = _with_home(sub.add_parser("monitoring", help="show local or paired-node structured monitoring observation"))
+    p_monitoring.add_argument("node", nargs="?")
+
     p_revoke = _with_home(sub.add_parser("revoke", help="remove a paired node"))
     p_revoke.add_argument("node")
 
@@ -153,6 +173,36 @@ def build_parser() -> argparse.ArgumentParser:
     p_result.add_argument("task_id")
     p_result.add_argument("--node")
 
+    p_release = sub.add_parser("release", help="request/approve/track hub-queued Ellie Retail release operations, or run one locally")
+    release_sub = p_release.add_subparsers(dest="release_command", required=True)
+    p_release_request = _with_home(release_sub.add_parser("request", help="request a release operation via the hub queue"))
+    p_release_request.add_argument("target")
+    p_release_request.add_argument("action", choices=["check", "stage", "activate", "rollback"])
+    p_release_request.add_argument("--version")
+    p_release_request.add_argument("--idempotency-key")
+    p_release_approve = _with_home(release_sub.add_parser("approve", help="give the explicit second approval a staged activate/rollback operation needs before it is claimable"))
+    p_release_approve.add_argument("operation_id")
+    p_release_status = _with_home(release_sub.add_parser("status", help="fetch a release operation's status"))
+    p_release_status.add_argument("operation_id")
+    p_release_worker = _with_home(release_sub.add_parser("worker", help="poll the hub for release operations targeted at this node and execute them"))
+    p_release_worker.add_argument("--once", action="store_true")
+    p_release_worker.add_argument("--poll-interval", type=float, default=5.0)
+    p_release_worker.add_argument("--timeout-seconds", type=int, default=120)
+    p_release_run = _with_home(release_sub.add_parser("run", help="run a release operation directly against this node's local retail_release configuration, bypassing the hub queue"))
+    p_release_run.add_argument("action", choices=["check", "stage", "activate", "rollback"])
+    p_release_run.add_argument("--version")
+    p_release_run.add_argument("--timeout-seconds", type=int, default=120)
+
+    p_maintenance = _with_home(sub.add_parser("maintenance", help="report or prune expired Hermes Link state"))
+    p_maintenance.add_argument("--apply", action="store_true", help="apply deletions; the default is a dry run")
+    p_maintenance.add_argument("--json", action="store_true", help="emit machine-readable JSON")
+    p_maintenance.add_argument("--nonce-retention-days", type=int, default=1)
+    p_maintenance.add_argument("--token-retention-days", type=int, default=7)
+    p_maintenance.add_argument("--task-retention-days", type=int, default=30)
+    p_maintenance.add_argument("--audit-retention-days", type=int, default=90)
+    p_maintenance.add_argument("--file-retention-days", type=int, default=30)
+    p_maintenance.add_argument("--orphan-file-min-age-hours", type=int, default=24)
+
     return parser
 
 
@@ -180,13 +230,15 @@ def _load_hub_config(paths) -> dict[str, Any]:
 
 
 def _save_hub_config(paths, data: dict[str, Any]) -> None:
-    paths.link_home.mkdir(parents=True, exist_ok=True)
+    ensure_private_dir(paths.link_home)
     _hub_config_path(paths).write_text(json.dumps(data, indent=2, sort_keys=True) + "\n")
+    secure_file_mode(_hub_config_path(paths))
 
 
 def _json_request(method: str, url: str, data: dict | None = None, headers: dict[str, str] | None = None) -> dict:
     body = None if data is None else json.dumps(data, sort_keys=True).encode()
-    req = urllib.request.Request(url, data=body, method=method, headers=headers or {})
+    headers = {**(headers or {}), PROTOCOL_VERSION_HEADER: str(PROTOCOL_VERSION)}
+    req = urllib.request.Request(url, data=body, method=method, headers=headers)
     if body is not None:
         req.add_header("Content-Type", "application/json")
     with urllib.request.urlopen(req, timeout=30) as resp:
@@ -226,7 +278,7 @@ def cmd_nodes(args) -> int:
     pairings = store.list_pairings()
     rows: list[dict[str, Any]] = [{"node_id": config.node_id, "display_name": config.display_name, "base_url": config.base_url, "status": "self", "capabilities": config.capabilities or {}}]
     for p in pairings:
-        row = {"node_id": p.peer_node_id, "base_url": p.peer_base_url, "trust_level": p.trust_level, "status": "paired"}
+        row: dict[str, Any] = {"node_id": p.peer_node_id, "base_url": p.peer_base_url, "trust_level": p.trust_level, "status": "paired"}
         if args.probe:
             try:
                 row["probe"] = _signed_request(config, p, "GET", "/introspect/node")
@@ -329,6 +381,25 @@ def cmd_update_check(args) -> int:
     return 0
 
 
+def cmd_monitoring(args) -> int:
+    paths, store, config = _store_and_config(args.home)
+    if args.node:
+        pairing = _get_pairing_or_error(store, args.node)
+        if not pairing:
+            return 2
+        data = _signed_request(config, pairing, "GET", "/monitoring")
+        print(json.dumps(data, indent=2, sort_keys=True))
+        return 0
+    monitoring_config = (config.capabilities or {}).get("monitoring") or {}
+    if not monitoring_config.get("enabled"):
+        print("monitoring disabled; set capabilities.monitoring.enabled in config.json", file=sys.stderr)
+        return 2
+    observation = collect_observation(config, timeout_seconds=monitoring_config.get("timeout_seconds"))
+    store.save_monitoring_observation(observation)
+    print(json.dumps(observation, indent=2, sort_keys=True))
+    return 0
+
+
 def cmd_pair(args) -> int:
     paths, store, config = _store_and_config(args.home)
     remote = args.node_url.rstrip("/")
@@ -348,42 +419,19 @@ def cmd_pair(args) -> int:
     complete = _json_request("POST", remote + "/pair/complete", payload)
     node = complete["node"]
     shared_secret = complete.get("shared_secret", shared_secret)
-    store.upsert_pairing(PairingRecord(node["node_id"], remote, shared_secret, "dispatch"))
+    store.upsert_pairing(PairingRecord(node["node_id"], remote, shared_secret, "dispatch", granted_capabilities=[]))
     store.upsert_node(NodeRecord(node["node_id"], node.get("display_name", node["node_id"]), remote, node.get("capabilities") or {}))
     print(f"Paired with {node['node_id']} at {remote}")
     return 0
 
 
-def cmd_enroll(args) -> int:
-    paths, store, config = _store_and_config(args.home)
-    hub = args.hub_url.rstrip("/")
-    shared_secret = generate_secret()
-    payload = {
-        "token": args.token,
-        "enrollment_token": args.token,
-        "pairing_token": args.token,
-        "node_id": config.node_id,
-        "display_name": config.display_name,
-        "base_url": config.base_url,
-        "capabilities": config.capabilities or {},
-        "shared_secret": shared_secret,
-    }
-    complete = _json_request("POST", hub + "/enroll", payload)
-    node = complete.get("node") or complete.get("hub") or {}
-    hub_node_id = complete.get("hub_node_id") or node.get("node_id") or complete.get("node_id") or "hub"
-    hub_display_name = complete.get("hub_display_name") or node.get("display_name") or complete.get("display_name") or hub_node_id
-    hub_base_url = complete.get("hub_base_url") or node.get("base_url") or complete.get("base_url") or hub
-    if hub_node_id == config.node_id and hub_base_url == config.base_url:
-        hub_node_id = "dave-link-hub"
-        hub_display_name = "Dave Link Hub"
-        hub_base_url = hub
-    shared_secret = complete.get("shared_secret") or complete.get("worker_secret") or complete.get("secret") or complete.get("hmac_secret") or shared_secret
-    trust_level = complete.get("trust_level", "hub")
-    store.upsert_pairing(PairingRecord(hub_node_id, hub_base_url, shared_secret, trust_level))
-    store.upsert_node(NodeRecord(hub_node_id, hub_display_name, hub_base_url, complete.get("capabilities") or node.get("capabilities") or {}))
-    store.add_audit("hub.enrolled", peer_node_id=hub_node_id, summary="enrolled with hub", details={"hub_url": hub})
-    print(f"Enrolled with {hub_node_id} at {hub_base_url}")
-    print(f"Worker: python -m hermes_link --home {paths.link_home} worker --hub {hub_node_id}")
+def cmd_grant(args) -> int:
+    _paths, store, _config = _store_and_config(args.home)
+    if not store.set_pairing_granted_capabilities(args.node, sorted(BUNDLES[args.role])):
+        print(f"unknown paired node: {args.node}", file=sys.stderr)
+        return 2
+    store.add_audit("pair.role_granted", peer_node_id=args.node, summary=f"assigned role {args.role}")
+    print(f"Assigned {args.role} to paired node {args.node}")
     return 0
 
 
@@ -534,6 +582,12 @@ def cmd_hub(args) -> int:
         row = store.create_enrollment_token(args.node_id, ttl_seconds=args.ttl, aliases=args.alias or [])
         print(row["token"])
         return 0
+    if args.hub_command == "grant":
+        if not store.set_granted_capabilities(args.node, sorted(BUNDLES[args.role])):
+            print(f"unknown enrolled node: {args.node}", file=sys.stderr)
+            return 2
+        print(f"Assigned {args.role} to enrolled node {args.node}")
+        return 0
     if args.hub_command == "serve":
         print(f"Hermes Link hub serving on {args.host}:{args.port}")
         serve_hub(_hub_db_path(paths), args.host, args.port)
@@ -558,13 +612,27 @@ def cmd_enroll(args) -> int:
 
 
 def cmd_worker(args) -> int:
-    paths = resolve_paths(args.home)
+    paths, _store, config = _store_and_config(args.home)
     hub = _load_hub_config(paths)
+    monitoring_config = (config.capabilities or {}).get("monitoring") or {}
+    observation_provider: Callable[[], dict[str, Any]] | None = None
+    if monitoring_config.get("enabled"):
+        def provide_observation() -> dict[str, Any]:
+            return collect_observation(config, timeout_seconds=monitoring_config.get("timeout_seconds"))
+
+        observation_provider = provide_observation
     if args.once:
         did_work = hub_worker_once(hub["hub_url"], hub["node_token"])
         print("claimed task" if did_work else "no pending task")
         return 0
-    hub_worker_loop(hub["hub_url"], hub["node_token"], poll_interval=args.poll_interval)
+    stop_event = threading.Event()
+    previous_handler = signal.signal(signal.SIGTERM, lambda _signum, _frame: stop_event.set())
+    try:
+        hub_worker_loop(hub["hub_url"], hub["node_token"], poll_interval=args.poll_interval, stop_event=stop_event, observation_provider=observation_provider)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        signal.signal(signal.SIGTERM, previous_handler)
     return 0
 
 
@@ -583,6 +651,111 @@ def cmd_hub_status(args) -> int:
     hub = _load_hub_config(paths)
     data = hub_json_request("GET", hub["hub_url"] + f"/tasks/{args.task_id}/result", token=hub["node_token"])
     print(json.dumps(data, indent=2, sort_keys=True))
+    return 0
+
+
+def cmd_hub_monitoring(args) -> int:
+    paths = resolve_paths(args.home)
+    hub = _load_hub_config(paths)
+    data = hub_json_request("GET", hub["hub_url"] + f"/nodes/{args.node}/monitoring", token=hub["node_token"])
+    print(json.dumps(data, indent=2, sort_keys=True))
+    return 0
+
+
+def cmd_release_request(args) -> int:
+    paths = resolve_paths(args.home)
+    hub = _load_hub_config(paths)
+    payload: dict[str, Any] = {"target_node_id": args.target, "action": args.action}
+    if args.version:
+        payload["version"] = args.version
+    if args.idempotency_key:
+        payload["idempotency_key"] = args.idempotency_key
+    data = hub_json_request("POST", hub["hub_url"] + "/release/operations", payload, token=hub["node_token"])
+    print(json.dumps(data, indent=2, sort_keys=True))
+    return 0
+
+
+def cmd_release_approve(args) -> int:
+    paths = resolve_paths(args.home)
+    hub = _load_hub_config(paths)
+    data = hub_json_request("POST", hub["hub_url"] + f"/release/operations/{args.operation_id}/approve", {}, token=hub["node_token"])
+    print(json.dumps(data, indent=2, sort_keys=True))
+    return 0
+
+
+def cmd_release_status(args) -> int:
+    paths = resolve_paths(args.home)
+    hub = _load_hub_config(paths)
+    data = hub_json_request("GET", hub["hub_url"] + f"/release/operations/{args.operation_id}", token=hub["node_token"])
+    print(json.dumps(data, indent=2, sort_keys=True))
+    return 0
+
+
+def _retail_release_settings(config: LinkConfig) -> tuple[str, str] | None:
+    retail = ((config.capabilities or {}).get("monitoring") or {}).get("retail_release") or {}
+    update_script = retail.get("update_script")
+    prefix = retail.get("prefix")
+    if not update_script or not prefix:
+        return None
+    return update_script, prefix
+
+
+def cmd_release_worker(args) -> int:
+    paths, _store, config = _store_and_config(args.home)
+    hub = _load_hub_config(paths)
+    settings = _retail_release_settings(config)
+    if not settings:
+        print("capabilities.monitoring.retail_release.update_script and .prefix must be configured", file=sys.stderr)
+        return 2
+    update_script, prefix = settings
+    if args.once:
+        did_work = release_worker_once(hub["hub_url"], hub["node_token"], update_script, prefix, timeout_seconds=args.timeout_seconds)
+        print("claimed release operation" if did_work else "no pending release operation")
+        return 0
+    stop_event = threading.Event()
+    previous_handler = signal.signal(signal.SIGTERM, lambda _signum, _frame: stop_event.set())
+    try:
+        release_worker_loop(hub["hub_url"], hub["node_token"], update_script, prefix, timeout_seconds=args.timeout_seconds, poll_interval=args.poll_interval, stop_event=stop_event)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        signal.signal(signal.SIGTERM, previous_handler)
+    return 0
+
+
+def cmd_release_run(args) -> int:
+    _paths, _store, config = _store_and_config(args.home)
+    settings = _retail_release_settings(config)
+    if not settings:
+        print("capabilities.monitoring.retail_release.update_script and .prefix must be configured", file=sys.stderr)
+        return 2
+    update_script, prefix = settings
+    execution = run_release_operation(update_script, prefix, args.action, version=args.version, timeout_seconds=args.timeout_seconds)
+    print(json.dumps({"status": execution.status, "exit_code": execution.exit_code, "stdout": execution.stdout, "stderr": execution.stderr}, indent=2, sort_keys=True))
+    return 0 if execution.status == "succeeded" else 1
+
+
+def cmd_maintenance(args) -> int:
+    values = {
+        "nonce_retention_days": args.nonce_retention_days,
+        "token_retention_days": args.token_retention_days,
+        "task_retention_days": args.task_retention_days,
+        "audit_retention_days": args.audit_retention_days,
+        "file_retention_days": args.file_retention_days,
+        "orphan_file_min_age_hours": args.orphan_file_min_age_hours,
+    }
+    if any(value < 0 for value in values.values()):
+        print("retention periods must be non-negative", file=sys.stderr)
+        return 2
+    paths = resolve_paths(args.home)
+    report = run_retention(paths, RetentionConfig(**values), dry_run=not args.apply)
+    if args.json:
+        print(json.dumps(report, indent=2, sort_keys=True))
+        return 0
+    mode = "dry-run" if report["dry_run"] else "applied"
+    print(f"Hermes Link maintenance ({mode})")
+    for category, count in sorted(report["categories"].items()):
+        print(f"{category}: {count}")
     return 0
 
 
@@ -610,6 +783,8 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_pair_token_create(args)
         if args.command == "pair":
             return cmd_pair(args)
+        if args.command == "grant":
+            return cmd_grant(args)
         if args.command == "hub":
             return cmd_hub(args)
         if args.command == "enroll":
@@ -620,6 +795,19 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_hub_send(args)
         if args.command == "hub-status":
             return cmd_hub_status(args)
+        if args.command == "hub-monitoring":
+            return cmd_hub_monitoring(args)
+        if args.command == "release":
+            if args.release_command == "request":
+                return cmd_release_request(args)
+            if args.release_command == "approve":
+                return cmd_release_approve(args)
+            if args.release_command == "status":
+                return cmd_release_status(args)
+            if args.release_command == "worker":
+                return cmd_release_worker(args)
+            if args.release_command == "run":
+                return cmd_release_run(args)
         if args.command == "nodes":
             return cmd_nodes(args)
         if args.command == "introspect":
@@ -630,6 +818,8 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_sessions(args)
         if args.command == "update-check":
             return cmd_update_check(args)
+        if args.command == "monitoring":
+            return cmd_monitoring(args)
         if args.command == "revoke":
             return cmd_revoke(args)
         if args.command == "plugins":
@@ -644,8 +834,8 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_status_or_result(args, include_result=False)
         if args.command == "result":
             return cmd_status_or_result(args, include_result=True)
-        if args.command == "worker":
-            return cmd_worker(args)
+        if args.command == "maintenance":
+            return cmd_maintenance(args)
     except FileNotFoundError as exc:
         print(f"missing config; run init first ({exc})", file=sys.stderr)
         return 2

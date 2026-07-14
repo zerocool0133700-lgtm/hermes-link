@@ -1,7 +1,6 @@
 import json
-from pathlib import Path
 
-from hermes_link.config import LinkConfig, LinkPaths, load_config, resolve_paths, save_config
+from hermes_link.config import LinkConfig, LinkPaths, default_capabilities, load_config, resolve_paths, save_config
 
 
 def test_resolve_paths_prefers_link_home(tmp_path, monkeypatch):
@@ -27,3 +26,23 @@ def test_save_and_load_config_roundtrip(tmp_path):
     loaded = load_config(paths)
     assert loaded == config
     assert json.loads(paths.config_path.read_text())["node_id"] == "node-a"
+
+
+def test_default_capabilities_includes_task_queue_limits():
+    caps = default_capabilities()
+    task_queue = caps["task_queue"]
+    assert task_queue["max_concurrency"] > 0
+    assert task_queue["max_per_peer_concurrency"] > 0
+    assert task_queue["max_queue_depth"] >= task_queue["max_concurrency"]
+
+
+def test_default_capabilities_monitoring_is_disabled_and_bounded_by_default():
+    caps = default_capabilities()
+    monitoring = caps["monitoring"]
+    assert monitoring["enabled"] is False
+    assert monitoring["timeout_seconds"] > 0
+    assert monitoring["systemd_services"] == []
+    assert monitoring["http_probes"] == []
+    assert monitoring["retail_release"]["enabled"] is False
+    assert monitoring["retail_release"]["prefix"] is None
+    assert monitoring["retail_release"]["update_script"] is None

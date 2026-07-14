@@ -1,6 +1,6 @@
 import json
 
-from hermes_link.protocol import json_response, parse_json_body, task_public_dict
+from hermes_link.protocol import parse_json_body, task_public_dict
 from hermes_link.models import LinkTask
 
 

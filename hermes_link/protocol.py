@@ -5,6 +5,14 @@ from typing import Any
 
 from .models import LinkTask, NodeRecord
 
+# Wire protocol version. Bump when the request/response contract changes in a way
+# that is not backward compatible. See docs/protocol-v1.md.
+PROTOCOL_VERSION = 1
+
+# Optional request header a client MAY send to declare the protocol version it
+# speaks. A server rejects requests whose declared version is newer than its own.
+PROTOCOL_VERSION_HEADER = "X-Hermes-Link-Protocol-Version"
+
 
 def parse_json_body(body: bytes) -> dict[str, Any]:
     try:
@@ -17,7 +25,10 @@ def parse_json_body(body: bytes) -> dict[str, Any]:
 
 
 def json_bytes(data: dict[str, Any], status: int = 200) -> bytes:
-    return json.dumps(data, sort_keys=True).encode() + b"\n"
+    # Stamp every response with the protocol version at this single choke point so
+    # both server.py and hub.py pick it up without touching each handler branch.
+    payload = {**data, "protocol_version": PROTOCOL_VERSION}
+    return json.dumps(payload, sort_keys=True).encode() + b"\n"
 
 
 def _text(value: Any) -> str:
@@ -35,6 +46,36 @@ def json_response(handler, status: int, data: dict[str, Any]) -> None:
     handler.send_header("Content-Length", str(len(payload)))
     handler.end_headers()
     handler.wfile.write(payload)
+
+
+def negotiate_protocol_version(handler) -> bool:
+    """Enforce request-side protocol compatibility for an HTTP handler.
+
+    Returns True if the request may proceed. If the client sent
+    ``X-Hermes-Link-Protocol-Version`` with an integer value newer than this
+    server understands, a 409 error response is written and False is returned.
+    An absent, equal, older, or unparseable header proceeds normally (additive:
+    existing callers that send no header are unaffected).
+    """
+    raw = handler.headers.get(PROTOCOL_VERSION_HEADER)
+    if raw is None:
+        return True
+    try:
+        client_version = int(raw)
+    except (TypeError, ValueError):
+        return True
+    if client_version > PROTOCOL_VERSION:
+        json_response(
+            handler,
+            409,
+            {
+                "error": "incompatible protocol version",
+                "server_protocol_version": PROTOCOL_VERSION,
+                "client_protocol_version": client_version,
+            },
+        )
+        return False
+    return True
 
 
 def node_public_dict(node: NodeRecord) -> dict[str, Any]:

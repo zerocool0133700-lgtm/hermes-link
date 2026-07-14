@@ -1,4 +1,3 @@
-import time
 
 from hermes_link.crypto import sign_request, verify_request_signature
 

@@ -2,7 +2,11 @@ import base64
 import hashlib
 import json
 import time
+import urllib.error
 
+from hermes_link.crypto import sign_request
+from hermes_link.models import PairingRecord
+from hermes_link.store import LinkStore
 from tests.test_server import request, signed_headers, start_server
 
 
@@ -39,6 +43,67 @@ def test_signed_file_transfer_stages_and_returns_content(tmp_path, monkeypatch):
         status, fetched = request("GET", base + f"/files/{data['file_id']}", headers=signed_headers("GET", f"/files/{data['file_id']}"))
         assert status == 200
         assert base64.b64decode(fetched["content_base64"]) == content
+    finally:
+        server.shutdown()
+
+
+def test_cross_peer_cannot_list_or_download_other_peers_files(tmp_path, monkeypatch):
+    server, base = start_server(tmp_path, monkeypatch)
+    store = LinkStore(tmp_path / "link.db")
+    store.upsert_pairing(
+        PairingRecord("box-c", "http://127.0.0.1:9998", "secret-c", "dispatch", granted_capabilities=["files.read-own"])
+    )
+    content = b"owner only file"
+    body = {
+        "filename": "secret.txt",
+        "mime_type": "text/plain",
+        "sha256": hashlib.sha256(content).hexdigest(),
+        "content_base64": base64.b64encode(content).decode(),
+    }
+    raw = json.dumps(body).encode()
+    try:
+        status, data = request("POST", base + "/files", body, signed_headers("POST", "/files", raw))
+        assert status == 200
+        file_id = data["file_id"]
+
+        # owner (box-a) can still list and download its own file
+        status, listing = request("GET", base + "/files", headers=signed_headers("GET", "/files"))
+        assert status == 200
+        assert any(f["file_id"] == file_id for f in listing["files"])
+
+        status, fetched = request("GET", base + f"/files/{file_id}", headers=signed_headers("GET", f"/files/{file_id}"))
+        assert status == 200
+
+        # box-c (a second, independently paired peer) must not see box-a's file in its listing
+        other_list_headers = sign_request("box-c", "secret-c", "GET", "/files", b"")
+        status, other_listing = request("GET", base + "/files", headers=other_list_headers)
+        assert status == 200
+        assert all(f["file_id"] != file_id for f in other_listing["files"])
+
+        # box-c must be forbidden from downloading box-a's file directly
+        other_get_headers = sign_request("box-c", "secret-c", "GET", f"/files/{file_id}", b"")
+        try:
+            request("GET", base + f"/files/{file_id}", headers=other_get_headers)
+        except urllib.error.HTTPError as exc:
+            assert exc.code == 403
+        else:
+            raise AssertionError("cross-peer file download should be forbidden")
+
+        # a genuinely nonexistent file id stays 404 (distinct from 403) for both peers
+        try:
+            request("GET", base + "/files/does-not-exist", headers=signed_headers("GET", "/files/does-not-exist"))
+        except urllib.error.HTTPError as exc:
+            assert exc.code == 404
+        else:
+            raise AssertionError("nonexistent file should 404 for owner peer")
+
+        nonexistent_other_headers = sign_request("box-c", "secret-c", "GET", "/files/does-not-exist", b"")
+        try:
+            request("GET", base + "/files/does-not-exist", headers=nonexistent_other_headers)
+        except urllib.error.HTTPError as exc:
+            assert exc.code == 404
+        else:
+            raise AssertionError("nonexistent file should 404 for other peer too")
     finally:
         server.shutdown()
 
