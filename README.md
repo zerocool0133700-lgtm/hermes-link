@@ -29,6 +29,7 @@ Build a minimal, secure LAN prototype:
 hermes link init
 hermes link serve
 hermes link pair <node-url>
+hermes link grant <node-id> --role <role>
 hermes link nodes
 hermes link send <node> "<task>"
 hermes link status <task-id>
@@ -63,5 +64,15 @@ Example: if Ellie on `ellie-home2` wants to pair to Jarvis on `windows-box`, Jar
 If Jarvis wants to pair back into Ellie, Ellie creates the token and Jarvis runs `pair http://<ellie-ip>:8765 --token <token-from-ellie>`.
 
 Important: create the token with the same `--home` path used by the running receiver service. A token created in a different Link home will be rejected as invalid by the service.
+
+Pairing establishes identity but grants no authority. On the receiving node,
+assign an explicit least-privilege role before the peer can call protected APIs:
+
+```bash
+hermes-link grant <peer-node-id> --role retail-observer
+```
+
+Hub enrollment is also default-deny. After enrollment, assign the enrolled node
+from the hub host with `hermes-link hub grant <node-id> --role <role>`.
 
 For public VPS usage, see `docs/cloudflare-tunnel-vps.md`.

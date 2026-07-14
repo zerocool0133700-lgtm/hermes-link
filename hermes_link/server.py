@@ -3,7 +3,6 @@ from __future__ import annotations
 from http.server import HTTPServer, BaseHTTPRequestHandler
 import base64
 import hashlib
-import json
 from pathlib import Path
 import secrets
 import threading
@@ -11,12 +10,15 @@ from urllib.parse import urlparse
 
 from . import __version__
 from .audit import safe_prompt_summary
+from .authorization import is_authorized
 from .config import LinkConfig, LinkPaths
 from .crypto import NODE_HEADER, verify_request_signature
 from .executor import run_hermes_task
+from .http_limits import DEFAULT_HTTP_LIMITS, HeaderTooLarge, HttpLimits, PayloadTooLarge, check_file_decoded_size, check_file_encoded_size, check_prompt_size, read_limited_body
 from .introspection import list_plugins, list_sessions, update_check
 from .models import FileRecord, LinkTask, NodeRecord, PairingRecord, utc_now
-from .protocol import json_response, node_public_dict, parse_json_body, profiles_public_dict, task_public_dict
+from .monitoring import collect_observation
+from .protocol import json_response, negotiate_protocol_version, node_public_dict, parse_json_body, profiles_public_dict, task_public_dict
 from .store import LinkStore
 
 
@@ -32,6 +34,7 @@ def make_handler(
     pairing_enabled: bool = False,
     pairing_token_ttl_seconds: int = 300,
     allowed_pair_nodes: set[str] | None = None,
+    http_limits: HttpLimits = DEFAULT_HTTP_LIMITS,
 ):
     store.init_schema()
     self_node = NodeRecord(config.node_id, config.display_name, config.base_url, config.capabilities or {})
@@ -48,8 +51,7 @@ def make_handler(
             return
 
         def _read_body(self) -> bytes:
-            length = int(self.headers.get("Content-Length", "0"))
-            return self.rfile.read(length) if length else b""
+            return read_limited_body(self, http_limits)
 
         def _json(self, status: int, data: dict):
             json_response(self, status, data)
@@ -79,6 +81,21 @@ def make_handler(
                 return False, peer
             return True, peer
 
+        def _require_capability(self, peer: str | None, capability: str) -> bool:
+            """Check the calling peer holds `capability`; write a 403 if not.
+
+            Must be called AFTER _require_signed (401 case) and BEFORE any
+            ownership check (which should also 403, but with a distinct error
+            body) so the ordering is: 401 -> 403 missing-capability -> 403/404
+            ownership.
+            """
+            pairing = store.get_pairing(peer) if peer else None
+            granted = pairing.granted_capabilities if pairing else None
+            if not is_authorized(granted, capability):
+                self._json(403, {"error": "missing capability", "capability": capability})
+                return False
+            return True
+
         def _file_dict(self, record: FileRecord, include_content: bool = False) -> dict:
             data = {
                 "file_id": record.file_id,
@@ -95,6 +112,8 @@ def make_handler(
             return data
 
         def do_GET(self):
+            if not negotiate_protocol_version(self):
+                return
             path = self._path()
             if path == "/health":
                 return self._json(200, health_payload())
@@ -104,12 +123,16 @@ def make_handler(
                 ok, peer = self._require_signed(b"")
                 if not ok:
                     return self._json(401, {"error": "unauthorized"})
+                if not self._require_capability(peer, "profiles.read"):
+                    return
                 store.add_audit("profiles.list.ok", peer_node_id=peer, summary="profile discovery")
                 return self._json(200, profiles_public_dict(self_node))
             if path == "/introspect/node":
                 ok, peer = self._require_signed(b"")
                 if not ok:
                     return self._json(401, {"error": "unauthorized"})
+                if not self._require_capability(peer, "node.read"):
+                    return
                 tasks = store.list_audit(limit=1)
                 payload = {
                     "kind": "node",
@@ -125,6 +148,8 @@ def make_handler(
                 ok, peer = self._require_signed(b"")
                 if not ok:
                     return self._json(401, {"error": "unauthorized"})
+                if not self._require_capability(peer, "introspection.plugins"):
+                    return
                 result = list_plugins()
                 store.add_audit(f"introspect.plugins.{result.status}", peer_node_id=peer, summary=result.status)
                 status = 200 if result.status == "ok" else 500
@@ -133,6 +158,8 @@ def make_handler(
                 ok, peer = self._require_signed(b"")
                 if not ok:
                     return self._json(401, {"error": "unauthorized"})
+                if not self._require_capability(peer, "node.read"):
+                    return
                 nodes_by_id = {node.node_id: node_public_dict(node) for node in store.list_nodes()}
                 direct_pairings = {pairing.peer_node_id: pairing for pairing in store.list_pairings()}
                 for peer_node_id, pairing in direct_pairings.items():
@@ -154,6 +181,8 @@ def make_handler(
                 ok, peer = self._require_signed(b"")
                 if not ok:
                     return self._json(401, {"error": "unauthorized"})
+                if not self._require_capability(peer, "introspection.sessions"):
+                    return
                 result = list_sessions()
                 store.add_audit(f"introspect.sessions.{result.status}", peer_node_id=peer, summary=result.status)
                 status = 200 if result.status == "ok" else 500
@@ -162,40 +191,73 @@ def make_handler(
                 ok, peer = self._require_signed(b"")
                 if not ok:
                     return self._json(401, {"error": "unauthorized"})
+                if not self._require_capability(peer, "introspection.release"):
+                    return
                 result = update_check()
                 store.add_audit(f"introspect.update.{result.status}", peer_node_id=peer, summary=result.status)
                 status = 200 if result.status == "ok" else 500
                 return self._json(status, result.data)
+            if path == "/monitoring":
+                ok, peer = self._require_signed(b"")
+                if not ok:
+                    return self._json(401, {"error": "unauthorized"})
+                if not self._require_capability(peer, "monitoring.read"):
+                    return
+                monitoring_config = (config.capabilities or {}).get("monitoring") or {}
+                if not monitoring_config.get("enabled"):
+                    return self._json(403, {"error": "monitoring disabled"})
+                observation = collect_observation(config, timeout_seconds=monitoring_config.get("timeout_seconds"))
+                store.save_monitoring_observation(observation)
+                store.add_audit("monitoring.read.ok", peer_node_id=peer, summary="monitoring observation")
+                return self._json(200, observation)
             if path == "/files":
-                ok, _peer = self._require_signed(b"")
+                ok, peer = self._require_signed(b"")
                 if not ok:
                     return self._json(401, {"error": "unauthorized"})
-                return self._json(200, {"files": [self._file_dict(row) for row in store.list_files()]})
+                assert peer is not None
+                if not self._require_capability(peer, "files.read-own"):
+                    return
+                return self._json(200, {"files": [self._file_dict(row) for row in store.list_files(peer_node_id=peer)]})
             if path.startswith("/files/"):
-                ok, _peer = self._require_signed(b"")
+                ok, peer = self._require_signed(b"")
                 if not ok:
                     return self._json(401, {"error": "unauthorized"})
+                if not self._require_capability(peer, "files.read-own"):
+                    return
                 file_id = path.strip("/").split("/", 1)[1]
                 record = store.get_file(file_id)
                 if not record:
                     return self._json(404, {"error": "file not found"})
+                if record.peer_node_id != peer:
+                    return self._json(403, {"error": "forbidden"})
                 return self._json(200, self._file_dict(record, include_content=True))
             if path.startswith("/tasks/"):
-                ok, _peer = self._require_signed(b"")
+                ok, peer = self._require_signed(b"")
                 if not ok:
                     return self._json(401, {"error": "unauthorized"})
+                if not self._require_capability(peer, "tasks.read-own"):
+                    return
                 parts = path.strip("/").split("/")
                 task_id = parts[1] if len(parts) >= 2 else ""
                 task = store.get_task(task_id)
                 if not task:
                     return self._json(404, {"error": "task not found"})
+                if task.peer_node_id != peer:
+                    return self._json(403, {"error": "forbidden"})
                 include_result = len(parts) == 3 and parts[2] == "result"
                 return self._json(200, task_public_dict(task, include_result=include_result))
             return self._json(404, {"error": "not found"})
 
         def do_POST(self):
+            if not negotiate_protocol_version(self):
+                return
             path = self._path()
-            body = self._read_body()
+            try:
+                body = self._read_body()
+            except HeaderTooLarge as exc:
+                return self._json(431, {"error": str(exc)})
+            except PayloadTooLarge as exc:
+                return self._json(413, {"error": str(exc)})
             try:
                 data = parse_json_body(body)
             except ValueError as exc:
@@ -225,7 +287,7 @@ def make_handler(
                     event = "pair.token_expired" if reason == "expired" else "pair.token_rejected"
                     store.add_audit(event, summary=reason, details={"token_prefix": str(token or "")[:4]})
                     return self._json(401, {"error": "invalid pairing token"})
-                store.upsert_pairing(PairingRecord(peer_node_id, peer_base_url, shared_secret, "dispatch"))
+                store.upsert_pairing(PairingRecord(peer_node_id, peer_base_url, shared_secret, "dispatch", granted_capabilities=[]))
                 store.upsert_node(NodeRecord(peer_node_id, data.get("display_name", peer_node_id), peer_base_url, data.get("capabilities") or {}))
                 store.add_audit("pair.complete", peer_node_id=peer_node_id, summary="paired node")
                 return self._json(200, {"node": node_public_dict(self_node), "shared_secret": shared_secret})
@@ -234,9 +296,15 @@ def make_handler(
                 ok, peer = self._require_signed(body)
                 if not ok:
                     return self._json(401, {"error": "unauthorized"})
+                if not self._require_capability(peer, "tasks.dispatch"):
+                    return
                 prompt = data.get("prompt")
                 if not isinstance(prompt, str) or not prompt.strip():
                     return self._json(400, {"error": "prompt is required"})
+                try:
+                    check_prompt_size(prompt, http_limits)
+                except PayloadTooLarge as exc:
+                    return self._json(413, {"error": str(exc)})
                 options = data.get("options") or {}
                 task = LinkTask.new(peer_node_id=peer or "unknown", prompt=prompt, options=options)
                 store.create_task(task)
@@ -250,12 +318,20 @@ def make_handler(
                 ok, peer = self._require_signed(body)
                 if not ok:
                     return self._json(401, {"error": "unauthorized"})
+                if not self._require_capability(peer, "introspection.sessions"):
+                    return
+                if not self._require_capability(peer, "tasks.dispatch"):
+                    return
                 session_id = data.get("session_id")
                 prompt = data.get("prompt")
                 if not isinstance(session_id, str) or not session_id.strip():
                     return self._json(400, {"error": "session_id is required"})
                 if not isinstance(prompt, str) or not prompt.strip():
                     return self._json(400, {"error": "prompt is required"})
+                try:
+                    check_prompt_size(prompt, http_limits)
+                except PayloadTooLarge as exc:
+                    return self._json(413, {"error": str(exc)})
                 options = data.get("options") or {}
                 options["resume_session"] = session_id
                 task = LinkTask.new(peer_node_id=peer or "unknown", prompt=prompt, options=options)
@@ -268,14 +344,24 @@ def make_handler(
                 ok, peer = self._require_signed(body)
                 if not ok:
                     return self._json(401, {"error": "unauthorized"})
+                if not self._require_capability(peer, "files.send"):
+                    return
                 filename = Path(str(data.get("filename") or "attachment.bin")).name
                 content_b64 = data.get("content_base64")
                 if not isinstance(content_b64, str):
                     return self._json(400, {"error": "content_base64 is required"})
                 try:
+                    check_file_encoded_size(content_b64, http_limits)
+                except PayloadTooLarge as exc:
+                    return self._json(413, {"error": str(exc)})
+                try:
                     content = base64.b64decode(content_b64.encode(), validate=True)
                 except Exception:
                     return self._json(400, {"error": "invalid base64 content"})
+                try:
+                    check_file_decoded_size(content, http_limits)
+                except PayloadTooLarge as exc:
+                    return self._json(413, {"error": str(exc)})
                 max_bytes = int(((config.capabilities or {}).get("files") or {}).get("max_bytes", 10 * 1024 * 1024))
                 if len(content) > max_bytes:
                     return self._json(413, {"error": "file exceeds max_bytes", "max_bytes": max_bytes})

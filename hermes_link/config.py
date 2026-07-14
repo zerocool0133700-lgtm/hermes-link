@@ -6,6 +6,8 @@ import os
 from pathlib import Path
 from typing import Any
 
+from .secrets import ensure_private_dir, secure_file_mode
+
 
 @dataclass(frozen=True, slots=True)
 class LinkPaths:
@@ -40,8 +42,9 @@ def resolve_paths(home: str | Path | None = None) -> LinkPaths:
 
 
 def save_config(paths: LinkPaths, config: LinkConfig) -> None:
-    paths.link_home.mkdir(parents=True, exist_ok=True)
+    ensure_private_dir(paths.link_home)
     paths.config_path.write_text(json.dumps(config.to_dict(), indent=2, sort_keys=True) + "\n")
+    secure_file_mode(paths.config_path)
 
 
 def load_config(paths: LinkPaths) -> LinkConfig:
@@ -59,6 +62,11 @@ def default_capabilities(max_task_seconds: int = 600) -> dict[str, Any]:
         "profiles": ["default"],
         "toolsets": [],
         "max_task_seconds": max_task_seconds,
+        "task_queue": {
+            "max_concurrency": 2,
+            "max_per_peer_concurrency": 1,
+            "max_queue_depth": 8,
+        },
         "introspection": True,
         "introspection_kinds": ["node", "plugins", "sessions", "update"],
         "files": {
@@ -70,4 +78,11 @@ def default_capabilities(max_task_seconds: int = 600) -> dict[str, Any]:
         },
         "sessions": {"list": True, "chat": True},
         "link_update": {"check": True, "remote": False},
+        "monitoring": {
+            "enabled": False,
+            "timeout_seconds": 5,
+            "systemd_services": [],
+            "http_probes": [],
+            "retail_release": {"enabled": False, "prefix": None, "update_script": None},
+        },
     }

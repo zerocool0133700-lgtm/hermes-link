@@ -27,6 +27,16 @@ class PairingRecord:
     shared_secret: str
     trust_level: str = "dispatch"
     created_at: str | None = None
+    # Security capability grant -- distinct from NodeRecord.capabilities, which
+    # is advertised profile/toolset metadata, not a security grant.
+    #
+    #   None or []      -> default-deny; every capability check fails.
+    #   [...]           -> only the listed capabilities are authorized.
+    #
+    # Kept as the LAST field with this default so every existing positional or
+    # keyword construction of PairingRecord remains source-compatible, while
+    # the authorization layer safely treats the default as no authority.
+    granted_capabilities: list[str] | None = None
 
 
 @dataclass(slots=True)
